@@ -26,8 +26,9 @@ and `session_history.tmux` (the entry point that wires hooks + bindings).
 16. [Hook & binding reference](#16-hook--binding-reference)
 17. [Subcommand reference](#17-subcommand-reference)
 18. [Testing](#18-testing)
-19. [Known limitations](#19-known-limitations)
-20. [File map](#20-file-map)
+19. [Persistence across server restarts (tmux-resurrect round-trip)](#19-persistence-across-server-restarts-tmux-resurrect-round-trip)
+20. [Known limitations](#20-known-limitations)
+21. [File map](#21-file-map)
 
 ---
 
@@ -120,6 +121,10 @@ All state lives in tmux **global user options**, namespaced `@session-history-*`
 
 The empty string is the canonical "unset/empty" value for all list options
 (never `[]` or similar). `0` is a valid `idx`.
+
+None of this state survives a server restart — global user options die with the
+server. §19 specifies the optional sidecar round-trip (synchronized with
+tmux-resurrect's save/restore hooks) that persists it across reboots.
 
 ---
 
@@ -484,6 +489,10 @@ bind-key <forward-key> run-shell '${SCRIPT} forward "#{session_name}"'
 bind-key <pick-key>    run-shell '${SCRIPT} pick   "#{session_name}"'
 ```
 
+The §19 persistence wiring is deliberately **external**: two
+`@resurrect-hook-*` options in the user's `tmux.conf`, not hooks or bindings
+installed by the entry script.
+
 The entry script also defaults `@session-history-dwell-ms` to `30000` if unset,
 and sets `@session-history-toggle-enabled` on/off from the toggle key.
 
@@ -505,7 +514,9 @@ and sets `@session-history-toggle-enabled` on/off from the toggle key.
 | `forward <s>` | Walk toward newer entries. |
 | `pick <s>` | fzf picker over live history. |
 | `status` | Print timeline (cursor in `[ ]`) and relevance list. |
-| `reset` | Clear all state. |
+| `reset` | Clear all state; best-effort delete the persistence sidecar (§19, D5). |
+| `export` | Write the four persistent state options to the sidecar file (§19). |
+| `import` | Load sidecar into the options and reconcile with reality; no-op if absent/corrupt (§19). |
 
 ---
 
@@ -530,7 +541,160 @@ prune `save` is deferred until after the triggering command returns.
 
 ---
 
-## 19. Known limitations
+## 19. Persistence across server restarts (tmux-resurrect round-trip)
+
+**Status: design resolved; implementation pending.** All five TODO(open)
+questions are closed — see *Design decisions* at the end of this section. The
+engine state (timeline, cursor,
+current, relevance list) lives in tmux global user options and dies with the
+server. This section specifies a sidecar file round-trip synchronized with
+tmux-resurrect's save/restore cycle, so that after a reboot resurrect rebuilds
+the sessions and session-history rebuilds *where you were in them*.
+
+### Artifact: the sidecar file
+
+| Item | Value |
+|---|---|
+| Path | `<resurrect-dir>/session-history.state` — fixed name (D1) |
+| Resurrect-dir resolution | mirror resurrect: `@resurrect-dir` user option, else `~/.tmux/resurrect` if it exists, else `${XDG_DATA_HOME:-~/.local/share}/tmux/resurrect` |
+| Format | `key<TAB>value` lines for `hist`, `idx`, `current`, `tlist`; values are the raw `\n`-joined option payloads (session names cannot contain newlines, tmux-enforced) |
+| Write discipline | atomic: temp file + `mv` within the same directory |
+
+`mode` is intentionally **not** persisted (one-shot handoff flag, §4).
+
+Resurrect's own cleanup (`remove_old_backups`) only matches
+`tmux_resurrect_*.txt` files, so it never deletes the sidecar. Retention:
+**keep forever** (D2) — a single constant-size file; nothing rotates it and
+nothing needs to.
+
+### Wiring (external; user's `tmux.conf`)
+
+```
+set -g @resurrect-hook-post-save-all    "run-shell '<plugin>/scripts/session_history.sh export'"
+set -g @resurrect-hook-post-restore-all "run-shell '<plugin>/scripts/session_history.sh import'"
+```
+
+Both hooks are zero-argument (verified in resurrect source: `execute_hook
+"post-save-all"` / `"post-restore-all"` pass no args; only `post-save-layout`
+receives the state file path), so the engine derives the sidecar path itself.
+Cadence: `post-save-all` fires at the end of every resurrect save — every
+continuum interval (default 15 min) and every manual save.
+
+The wiring ships as a README recipe ("Surviving reboots with tmux-resurrect")
+only (D6): the entry script performs no resurrect detection, emits no warning,
+and never writes `@resurrect-hook-*` options.
+
+### `export` subcommand
+
+1. Take the engine `flock` (§13).
+2. Read the four persistent options; write the sidecar atomically.
+3. Write **raw state** (D3): the four options verbatim, dead entries included —
+   no `list-sessions` snapshot, no prune. Import must prune regardless
+   (sessions can die between the last save and the restore), so import time is
+   the single liveness checkpoint; prune-at-export would duplicate the logic
+   for zero correctness gain.
+
+### `import` subcommand
+
+1. Take the engine `flock`.
+2. Sidecar missing or malformed → **no-op** (fresh bootstrap via existing
+   `init`). Never fail the hook.
+3. Load `hist`/`idx`/`current`/`tlist` into the options.
+4. Reconcile with reality using the `prune_dead` machinery (§10): drop
+   entries whose sessions did not come back; adjust/clamp `idx`; re-derive
+   `current` from the attached client if it differs. Then apply the §10 caps.
+5. Reconcile rule when imported `current` (Y) ≠ attached session (X):
+   **cursor-adopt** (D4) — the §11 close-relocation treatment applied to the
+   post-restore landing. Set `CURRENT = X`; move the cursor to X's *existing*
+   position in the imported timeline (append at the end only if X is absent —
+   never `move_to_tip`, never a collapse); **do not touch `tlist`**, so Y
+   remains #1 and the first toggle after a reboot returns to the session last
+   in use. X earns relevance only by dwell (§8), exactly like a walked-to
+   session. Import never issues `switch-client`: it records reality, it does
+   not move the client — resurrect's mid-restore walk-through is what moves
+   the client, and it is fully settled before `post-restore-all` fires.
+
+### Ordering & concurrency
+
+- `post-restore-all` fires after resurrect has rebuilt *everything*, including
+  active/alternate session restoration (verified in `restore.sh main()`).
+- The client landing on the last session fires `client-session-changed`
+  asynchronously (§13). The landing hook may run before or after `import`;
+  both orders converge: import overwrites bootstrap state, and the reconcile
+  step re-derives from the attached client — the same self-correcting argument
+  as the close-relocation case (§11).
+- Mid-restore, resurrect walks the client through the sessions it opens, so a
+  *storm* of `client-session-changed` hooks fires against bootstrap state; all
+  of it is overwritten by import, which runs last (`post-restore-all` fires
+  after every session exists and after resurrect's final client positioning).
+  Import therefore always observes the client's final post-restore position.
+- During restore, resurrect's session creation fires `session-created`
+  (`maintain`) once per rebuilt session — flock-serialized no-ops by design.
+
+### Failure modes
+
+- Missing/corrupt sidecar → no-op import; engine bootstraps as today.
+- Sidecar referencing sessions that no longer exist → pruned on import.
+- Import racing another engine command → queues on the `flock` (§13).
+
+### Testing (extends §18)
+
+- kill-server → resurrect restore → import: assert the four options equal the
+  exported state after reconcile.
+- Export containing a session that did not come back: entry pruned, `idx`
+  adjusted per §10.
+- Import racing the landing `client-session-changed`, both orders: assert
+  convergence under cursor-adopt (D4) — `current` = the attached session, the
+  landing is not promoted, `tlist`'s head is unchanged.
+- `reset` deletes the sidecar; a subsequent `import` bootstraps from scratch
+  (D5).
+- Toggle disabled: import restores `hist`/`idx`/`current`, leaves `tlist`
+  empty (§9 gating).
+
+### Design decisions (resolved)
+
+All five TODO(open) questions are closed. Rationale, with the verified
+resurrect-source facts that decided them:
+
+- **D1 (Q1) — Fixed sidecar name.** `<resurrect-dir>/session-history.state`,
+  overwritten on every export. `post-save-all` receives no path argument, so a
+  timestamped sibling would have to re-derive its name via `readlink last` —
+  and resurrect *deletes* a newly written save when it is byte-identical to
+  the previous one (the `files_differ` branch of `save_all`, after
+  `post-save-layout`), which would orphan a per-save sidecar and leave `last`
+  pointing at an older file. A fixed name sidesteps both; rollback fidelity is
+  traded away consciously (§20).
+- **D2 (Q2) — Keep forever.** Single constant-size file, never matched by
+  resurrect's `tmux_resurrect_*.txt` cleanup glob; nothing rotates it, nothing
+  needs to.
+- **D3 (Q3) — Raw export, reconcile only at import.** Import must prune
+  regardless (sessions can die between the last save and the restore), so
+  import time is the single liveness checkpoint; export stays a
+  dependency-free dump of the four options.
+- **D4 (Q4) — Cursor-adopt, *not* the earlier inline proposal (a).** When
+  imported `current` (Y) ≠ attached (X): adopt reality for cursor/current —
+  `CURRENT = X`, cursor to X's existing position, append-only if absent — and
+  promote nothing. Proposal (a) (treat the landing as a NAVIGATION:
+  collapse+append+promote) was rejected because promoting an *unchosen*
+  attach-landing to #1 of `tlist` is exactly the behavior §11 exists to
+  prevent, and `move_to_tip(X)` would clobber the restored cursor position.
+  Under cursor-adopt the first toggle after a reboot returns to Y, the session
+  last in use; X earns relevance only by dwell. Import never moves the client,
+  and `post-restore-all` fires strictly after all sessions are rebuilt and
+  after resurrect's final client positioning, so import always sees the final
+  resting position (the mid-restore landing storm is settled first).
+- **D5 (Q2b) — `reset` also deletes the sidecar** (best-effort `rm -f` via the
+  same resurrect-dir resolution helper as export/import; silent on failure),
+  so a later resurrect restore cannot resurrect state the user asked to
+  forget.
+- **D6 (Q5) — README recipe only.** Document the two conf lines as a shipped
+  recipe ("Surviving reboots with tmux-resurrect"). No resurrect detection,
+  no warning, no auto-wiring — the entry script never writes
+  `@resurrect-hook-*` options, honoring §16's external-wiring decision.
+
+---
+
+## 20. Known limitations
 
 - **Single attached client.** All state is global; two clients switching
   independently share one timeline and one relevance list.
@@ -540,10 +704,19 @@ prune `save` is deferred until after the triggering command returns.
 - **No output-activity signal** by design (§12); relevance is selection + dwell.
 - **Session names** must not contain newlines (tmux-enforced) and ideally not
   double-quotes (used in `run-shell` argument quoting for dwell).
+- **Persistence is opt-in and external.** State still dies with the server
+  unless the two `@resurrect-hook-*` lines (§19) are present in `tmux.conf`;
+  the engine does not wire them itself. `export`/`import` are fully specced
+  (design resolved, §19) but not implemented.
+- **Rollback fidelity.** Restoring an *older* resurrect save (the documented
+  `ln -sf <save> last` rollback flow) restores the older session *set*, but
+  the fixed-name sidecar always holds the *latest* navigation state (D1).
+  Import's prune keeps the result safe; the timeline reflects current habits
+  rather than the moment of the rolled-back save.
 
 ---
 
-## 20. File map
+## 21. File map
 
 ```
 session_history.tmux        Entry point: wires hooks, reads options, binds keys,
@@ -552,4 +725,8 @@ scripts/session_history.sh  The engine: all state, the reactive hook, the four
                             primitives, prune/cap, dwell, status/reset.
 README.md                   User documentation.
 SPEC.md                     This document.
+
+Runtime artifact (not shipped): `<resurrect-dir>/session-history.state` —
+sidecar written by `export`, read + reconciled by `import`, deleted by `reset`
+(§19). Fixed name, kept forever (D1, D2).
 ```
