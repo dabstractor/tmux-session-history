@@ -183,17 +183,17 @@ promote_tlist() {
     TLIST=("$s" "${nh[@]}")
 }
 
-# NAVIGATION helper: move `to` to the tip, preserving every other entry (dedup).
-# tmux sessions persist when you navigate away from them, so — unlike a browser —
-# there is no "forward" history to invalidate: history is an accumulating,
-# duplicate-free log of the sessions you have visited. Navigating to a session
-# (pick / sessionx / manual switch) therefore must never DROP other entries; it
-# only reorders `to` to the tip. (Earlier this collapsed forward history on
-# navigation from a non-tip cursor, which silently truncated the list whenever
-# you back'd/toggled and then switched — losing still-open sessions.)
-move_to_tip() {
+# NAVIGATION helper: browser-style "end of road". Keep hist[0..IDX] (everything
+# up to and including the cursor), drop every entry AFTER the cursor (the forward
+# history), remove `to` if already present, then append `to` as the new tip.
+# This is exactly what a browser does when you go back and then follow a new
+# link: the forward history is gone and `back` returns you to where you just
+# were. (PRD §4/§5: "collapse forward + append target at tip".) NOTE: a
+# session-close relocation is NOT a navigation and takes a different branch in
+# do_hook, so closing a session still preserves the forward history.
+collapse_and_append() {
     local to="$1" nh=() i
-    for i in "${!HIST[@]}"; do
+    for (( i=0; i<=IDX; i++ )); do
         [ "${HIST[$i]}" != "$to" ] && nh+=("${HIST[$i]}")
     done
     nh+=("$to")
@@ -239,7 +239,7 @@ do_hook() {
     # tmux relocating us because our current session just CLOSED — its last
     # window/pane was killed, kill-session ran, or a session picker did a
     # switch-then-kill. Such a landing must NOT reorder the timeline (no
-    # move_to_tip) and must NOT promote the relevance list: we simply move the
+    # collapse_and_append) and must NOT promote the relevance list: we move the
     # cursor to the landing session's EXISTING position so the forward history
     # survives (closing the middle must leave the top reachable via forward).
     # This also makes the outcome identical whether prune or this hook acquires
@@ -262,11 +262,12 @@ do_hook() {
     elif [ "$mt" = "toggle" ] && [ "$mtarget" = "$to" ]; then
         # TOGGLE: cursor move (no history collapse) + mark target relevant
         if i="$(index_of "$to")"; then IDX="$i"
-        else move_to_tip "$to"; IDX=$(( ${#HIST[@]} - 1 )); fi   # rare: not in history
+        else collapse_and_append "$to"; IDX=$(( ${#HIST[@]} - 1 )); fi   # rare: not in history
         toggle_enabled && promote_tlist "$to"
     else
-        # NAVIGATION (or a stale/unmatched flag): move `to` to tip + relevance
-        move_to_tip "$to"; IDX=$(( ${#HIST[@]} - 1 ))
+        # NAVIGATION (or a stale/unmatched flag): drop forward history, `to`
+        # becomes the tip (browser end-of-road) + relevance
+        collapse_and_append "$to"; IDX=$(( ${#HIST[@]} - 1 ))
         toggle_enabled && promote_tlist "$to"
     fi
 

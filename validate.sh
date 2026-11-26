@@ -432,19 +432,34 @@ eqq "$CURTEST: current preserved by cap" "$(getv current)" "Z"
 if printf ' %s ' " $(getlist hist) " | grep -qE ' (W|Y) '; then bad "$CURTEST: dead removed from hist" "W/Y still in hist"; else ok "$CURTEST: dead removed from hist"; fi
 killenv
 
-# --- T14: move_to_tip preserves entries (nav from non-tip cursor) ----------
-CURTEST="T14 navigation preserves existing entries"
+# --- T14: navigation collapses forward history (browser end-of-road) -------
+# PRD §4/§5: a NAVIGATION (pick / sessionx / manual switch) keeps hist[0..idx],
+# drops everything after the cursor, and appends the target as the new tip.
+# So back after a jump returns to where you just WERE, not to whatever session
+# happened to sit in front of the cursor before the jump.
+CURTEST="T14 navigation from non-tip cursor drops forward history"
 newenv
-for s in A B C; do tmux new-session -d -s "$s"; done
+for s in A B C D; do tmux new-session -d -s "$s"; done
 tmux set-option -g '@session-history-toggle-enabled' off
 tmux set-option -g '@session-history-dwell-ms' 0
 "$ENGINE" hook A; for s in B C; do "$ENGINE" hook "$s"; done   # hist=[A,B,C] idx=2(cur=C)
 do_walk back C                                                  # C->B (idx=1)
-do_walk back B                                                  # B->A (idx=0; current=A, not B)
+do_walk back B                                                  # B->A (idx=0; current=A)
 "$ENGINE" hook B                                                # nav to B from a non-tip cursor
-# move_to_tip(B): [A,B,C] -> remove B -> [A,C] -> append B -> [A,C,B]; C survives
-if printf ' %s ' " $(getlist hist) " | grep -qF ' C '; then ok "$CURTEST: C preserved after nav from non-tip"; else bad "$CURTEST: C was dropped (regression)" "hist=[$(getlist hist)]"; fi
-eqq "$CURTEST: B now at tip (idx=last)" "$(getv idx)" "2"
+# collapse_and_append(B): keep [0..0]=[A], drop C, remove B, append B -> [A,B]
+eqq "$CURTEST: forward history C dropped after nav from non-tip" "$(getlist hist)" "A B"
+eqq "$CURTEST: B is the new tip (idx=last)" "$(getv idx)" "1"
+eqq "$CURTEST: current B" "$(getv current)" "B"
+do_walk back B                                                  # back -> A (where we just were)
+eqq "$CURTEST: back after jump lands on A (idx=0)" "$(getv idx)" "0"
+eqq "$CURTEST: back after jump -> current A" "$(getv current)" "A"
+"$ENGINE" hook D                                                # nav to a NEW session from idx=0
+# keep [0..0]=[A], drop B, append D -> [A,D]
+eqq "$CURTEST: nav to new session from idx=0 collapses to [A,D]" "$(getlist hist)" "A D"
+eqq "$CURTEST: idx=1 after collapse" "$(getv idx)" "1"
+do_walk forward D                                               # dead at tip
+[ -z "$(getv mode)" ] && ok "$CURTEST: forward at tip is a no-op (no walk flag)" || bad "$CURTEST: forward at tip moved" "mode=[$(getv mode)]"
+eqq "$CURTEST: timeline unchanged after dead forward" "$(getlist hist)" "A D"
 killenv
 
 # --- T15: self-healing toggle (tlist all dead -> fallback) -----------------

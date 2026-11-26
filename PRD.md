@@ -345,7 +345,7 @@ Two independent mechanisms keep the landing from being treated as a navigation
 - **`do_hook` close-relocation detection.** If the session being LEFT
   (`from` = the previous `current`) no longer exists, the switch was forced by a
   close, so the hook performs a pure cursor move to the landing's existing
-  position (no `move_to_tip`, no `promote_tlist`, no dwell). This makes the
+  position (no `collapse_and_append`, no `promote_tlist`, no dwell). This makes the
   outcome identical whether the landing hook or `prune_dead` acquires the lock
   first.
 - **`prune_dead` cursor-based landing.** If the attached client can't be
@@ -607,7 +607,7 @@ and never writes `@resurrect-hook-*` options.
    **cursor-adopt** (D4) — the §11 close-relocation treatment applied to the
    post-restore landing. Set `CURRENT = X`; move the cursor to X's *existing*
    position in the imported timeline (append at the end only if X is absent —
-   never `move_to_tip`, never a collapse); **do not touch `tlist`**, so Y
+   never a `collapse_and_append`); **do not touch `tlist`**, so Y
    remains #1 and the first toggle after a reboot returns to the session last
    in use. X earns relevance only by dwell (§8), exactly like a walked-to
    session. Import never issues `switch-client`: it records reality, it does
@@ -677,7 +677,7 @@ resurrect-source facts that decided them:
   promote nothing. Proposal (a) (treat the landing as a NAVIGATION:
   collapse+append+promote) was rejected because promoting an *unchosen*
   attach-landing to #1 of `tlist` is exactly the behavior §11 exists to
-  prevent, and `move_to_tip(X)` would clobber the restored cursor position.
+  prevent, and `collapse_and_append(X)` would clobber the restored cursor position.
   Under cursor-adopt the first toggle after a reboot returns to Y, the session
   last in use; X earns relevance only by dwell. Import never moves the client,
   and `post-restore-all` fires strictly after all sessions are rebuilt and
